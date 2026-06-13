@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# LVS session state and reports (avoid committing workspace databases/photos)
+.lvs_state.json
+_diagnostics/
+gallery/
+ingest.db
+edit.db
+select/
+edits/
+masks/

@@ -1,0 +1,622 @@
+# ARCHMAP · LVS MASK GALLERY v0.4.0 (7 files, ~4.4kLoC)
+# Fusion: BATCHLINE v4 grep-density + LVS deep-architecture context
+# Grep fuel — zero fluff in symbol blocks. Deep context in preamble/gotchas.
+# ============================================================================
+
+## 0. FILE LIST  (name → role → lines)
+
+  lvs_mask_gallery.txt   2158L  MAIN GUI: Tk/Catppuccin, workspace auto-detect,
+                               HED-restricted matching, watermark guard, tiered
+                               source sorting, gallery/diag/commit pipeline.
+  matcher_core.txt        813L  CV ENGINE: multi-metric mask→source scoring
+                               (preview+HED+SSIM+time+MM+AR), phash clustering,
+                               cardinality cap, deterministic assignment.
+  state_manager.txt       409L  PERSISTENCE: .lvs_state.json v3, Path Healing,
+                               commit_renames (in-place, no _orphans/ subdir),
+                               edit.db match record writeback.
+  watermark_remover.txt   384L  WATERMARK STRIPPER: embedded 48×48 + 96×96
+                               alpha-map assets, multi-scale NCC detection
+                               (bottom-right 256×256), reverse-alpha blending.
+  gallery_builder.txt     163L  ATLAS BUILDER: composite JPEG grid, aspect-ratio
+                               preserving cells, dynamic canvas, quality fallback.
+  gallery_diagnostic.txt  290L  REPORT RENDERER: single maximal .txt from JSON
+                               diagnostics, per-mask deep dumps, problem lists
+                               (worst orphans, ambiguous, low-conf, overflow, sparse).
+  asset_b64.txt           168L  ASSET BACKUP: base64 PNG alpha maps (48×48, 96×96)
+                               consumed by watermark_remover (also embedded inline).
+
+
+## 1. ARCHITECTURE AT A GLANCE
+
+LVS Mask Gallery is a **Catppuccin-dark Tkinter desktop app** that matches
+Gemini-generated segmentation masks to their source photographs, lets the user
+correct mismatches via drag-and-drop UI, commits clean renames, and produces
+composite gallery atlases. It sits downstream of the SDhopper/LVS ingest pipeline.
+
+| Layer | File | Runtime | Core Responsibility |
+|-------|------|---------|---------------------|
+| **GUI + Control** | `lvs_mask_gallery.py` | Main Tk thread | Workspace auto-detect, session resume, HED-restricted preview loading, tiered row sorting, mask selection/reassignment, orphan tray, gallery/diag/commit pipeline, Eidolon glow status. |
+| **CV Matching** | `matcher_core.py` | Worker thread | Multi-metric deterministic scoring: preview edge overlap (primary), HED chamfer (secondary), SSIM, temporal consensus, mask-mask style, AR compatibility. phash clustering, cardinality cap (12 per source). |
+| **Persistence** | `state_manager.py` | Worker + main | `.lvs_state.json` v3 with Path Healing for moved workspaces; commit renames in-place; writes `mask_matches` records to downstream `edit.db`. |
+| **Watermark Strip** | `watermark_remover.py` | Worker thread | Multi-scale NCC search (bottom-right 256×256) against embedded alpha-map assets; gradient confirmation; reverse-alpha blend removal. |
+| **Atlas Builder** | `gallery_builder.py` | Worker thread | Aspect-ratio preserving grid layout, dynamic canvas sizing, JPEG quality fallback, 18% grey background. |
+| **Diagnostics** | `gallery_diagnostic.py` | Worker thread | Renders JSON diagnostics → single maximal `.txt` report with per-mask score dumps and ranked problem lists. |
+
+Data (relative to workspace root):
+
+```
+workspace/
+├── ingest.db              # INPUT from upstream SDhopper pipeline
+│                          #   previews.edge_map_data / edge_map_encoding
+│                          #   files.file_name (stem linkage)
+├── select/                # Unedited source photos (required for valid match targets)
+├── edits/output/          # Edited outputs (optional, tertiary confirmation)
+├── masks/                 # Raw Gemini-generated masks (input to matcher)
+│   ├── .lvs_state.json    # Session state v3 (assignments, diagnostics, wm_results)
+│   ├── _diagnostics/      # match_diag_{timestamp}.txt + .json
+│   └── gallery/           # Output: {stem}_gallery.jpg composite atlases
+└── edit.db                # DOWNSTREAM OUTPUT: mask_matches table (from agentic_edit)
+```
+
+---
+
+## 2. PIPELINE PHASES & DATA FLOW
+
+```
+[GUI] ──► autodetect_workspace() ──► PathsDialog ──► _run_matcher()
+   │                                      │
+   │                                      └── CLI: --db / --masks / --select
+   │
+   └──► _matcher_worker() (thread) ───────────────────────────────────────┐
+           │
+           ├──► WatermarkRemover.detect() ──► sample 5 masks
+           │      ├─ hits < 2  → skip removal
+           │      └─ hits ≥ 2 or --force-wm ──► sample_and_remove_all()
+           │
+           ├──► mc.load_heds_from_db() ──► restrict to select/ stems
+           │      └─ HED maps ONLY loaded for stems present in select/
+           │
+           ├──► mc.load_previews(select_dir) ──► REQUIRED valid_sources
+           │
+           ├──► mc.run_matcher()
+           │      Phase 1: Load HEDs (preview-restricted)
+           │      Phase 2: Load previews → valid_sources
+           │      Phase 3: Load edited (optional)
+           │      Phase 4: Load + quality-filter masks
+           │      Phase 5: phash clustering (temporal + mask-mask)
+           │      Phase 6: Multi-metric scoring (preview/HED/SSIM/time/MM/AR)
+           │      Phase 7: Consensus + cluster vote + rogue detection
+           │      Phase 8: Assignment + cardinality cap (MAX_PER_SRC=12)
+           │      Phase 9: Diagnostics JSON + summary
+           │
+           ├──► gd.save_report(diagnostics, _diagnostics/, wm_results)
+           │
+           ├──► sm.build_fresh_state() + sm.save_state()
+           │
+           └──► GUI _populate() (after 0ms after thread)
+                  │
+                  ├──► _ensure_all_masks_assigned() ──► orphan any unindexed files
+                  ├──► Tiered sort (HED+select+edited → select+edited → edited-only
+                  │                → select-only → unmatched)
+                  ├──► SourceRow per stem (HED thumb + select thumb + edited thumb)
+                  ├──► MaskCell grid per row (confidence ring, zoom on dbl-click)
+                  └──► OrphanTray (horizontal scroll, click-to-assign)
+```
+
+---
+
+## 3. DEPENDENCY GRAPH
+
+```
+matcher_core.py       ←─ lvs_mask_gallery.py  (as mc)
+state_manager.py      ←─ lvs_mask_gallery.py  (as sm)
+gallery_builder.py    ←─ lvs_mask_gallery.py  (as gb)
+gallery_diagnostic.py ←─ lvs_mask_gallery.py  (as gd)
+watermark_remover.py  ←─ lvs_mask_gallery.py  (direct import in _matcher_worker)
+asset_b64.txt         ── watermark_remover.py (redundant backup of embedded assets)
+
+External deps:
+  cv2, numpy, PIL, tkinter, sqlite3 (HED load from ingest.db)
+```
+
+---
+
+## 4. THREADING MODEL
+
+```
+Main Thread (Tk) ───────────────────────────────────────────────────────────
+   │ Event loop, widget redraw, canvas scroll, mouse/keyboard bindings
+   │ All UI creation, _populate(), selection highlight updates, glow badge
+   │
+   ├─► _matcher_worker (daemon) ── mc.run_matcher() + watermark + state save
+   │     └── progress via after(0, lambda: _status()) callbacks
+   │
+   └─► Gallery builder thread (daemon, on demand) ── gb.build_all_galleries()
+```
+
+**Critical thread-safety rules:**
+- Tk widgets are **never** touched from worker threads. All UI updates are
+  scheduled via `self.after(0, ...)`.
+- `_thumb_cache` is a module-level dict accessed from both threads; PIL
+  `ImageTk.PhotoImage` creation happens on the main thread during `_populate()`
+  after the worker finishes.
+- Watermark removal runs in the matcher worker thread before matching begins.
+
+---
+
+## 5. ENVIRONMENT & CONFIG FLOW
+
+| CLI arg | Used by | Effect |
+|---------|---------|--------|
+| `--db <path>` | `_autostart()`, `_open_paths_dialog()` | Override ingest.db path |
+| `--masks <dir>` | `_autostart()` | Override masks/ directory |
+| `--select <dir>` | `_autostart()` | Override select/ directory |
+| `--commit` | `main()` | Headless commit + exit (no GUI) |
+| `--headless` | `main()` | Full headless run (matcher + commit + exit) |
+| `--no-wm` | `main()` | Disable watermark detection/removal |
+| `--force-wm` | `main()` | Force watermark removal even if < 2 positive samples |
+
+**Watermark guard behavior:**
+- The UI checkbox "♻ Obliterate Google" is guarded by `_wm_guard()`:
+  if the user tries to uncheck it, the checkbox is forced back to `True`
+  and a snarky context message is displayed for 3 seconds.
+
+---
+
+## 6. CONSTANTS HUB  (module-level, grep targets)
+
+### lvs_mask_gallery.py
+  L47  APP_NAME="LVS Mask Gallery"
+  L48  VERSION="1.0.2"
+  L49  CODENAME="eidolon"
+  L50  DEVELOPER="ArcticWinter"
+  L53  BG="#1e1e2e"        L54  BG2="#2a2a3c"
+  L55  BG3="#313244"      L56  BG_ALT="#181825"
+  L57  FG="#cdd6f4"       L58  FG_DIM="#6c7086"
+  L59  GREEN="#a6e3a1"     L60  RED="#f38ba8"
+  L61  YELLOW="#f9e2af"    L62  BLUE="#89b4fa"
+  L63  ORANGE="#fab387"    L64  PURPLE="#cba6f7"
+  L65  TEAL="#94e2d5"      L66  LAVENDER="#b4befe"
+  L68  ROW_BG=BG            L69  ROW_BG_ALT=BG_ALT
+  L70  HEADER_BG="#11111b"  L71  CANVAS_BG="#13131f"
+  L72  ORPHAN_BG="#1e1218" L73  ACCENT=BLUE
+  L74  SEL_RING=LAVENDER    L75  TARGET_TINT="#1e2a3c"
+  L76  BORDER_DIM="#313244"  L77  BORDER_MED="#45475a"
+  L79  CONF_GREEN=mc.AUTO_CONF
+  L80  CONF_YELLOW=mc.MIN_CONF
+  L82  THUMB_MASK_MAX=(84,112)
+  L83  THUMB_HED_MAX=(88,117)
+  L84  THUMB_PREV_MAX=(100,133)
+  L85  MASKS_PER_ROW=6
+
+### matcher_core.py
+  L39  FW=256              L40  FH=192
+  L41  TOL=3.0             L42  PHASH_THRESH=10
+  L43  MM_PHASH_THRESH=12  L44  MIN_CONF=0.45
+  L45  AUTO_CONF=0.82      L46  MARGIN_K=30.0
+  L47  MAX_PER_SRC=12      L50  MIN_EDGE_PX=80
+  L51  MIN_EDGE_PCT=0.8   L53  SOBEL_THRESH_LO=20
+  L54  SOBEL_THRESH_HI=40  L55  CANNY_LO=30
+  L56  CANNY_HI=100        L58  TIME_WINDOW=120
+  L59  AR_POWER=4.0        L62  W_PREVIEW=0.45
+  L63  W_HED=0.25          L64  W_SSIM=0.10
+  L65  W_TIME=0.10         L66  W_MM=0.05
+  L67  W_AR=0.05           L69  MIN_RAW_SCORE=0.15
+  L71  MASK_EXTS={.png,.jpg,.jpeg,.webp}
+
+### state_manager.py
+  L36  STATE_FILE=".lvs_state.json"
+  L37  VERSION=3
+  L38  MATCH_VER="0.4.0"
+
+### watermark_remover.py
+  L24  _ASSET_48_B64 (embedded 48×48 alpha map PNG)
+  L55  _ASSET_96_B64 (embedded 96×96 alpha map PNG)
+
+### gallery_builder.py
+  L30  CANVAS_W=2048       L31  CANVAS_H=1536
+  L32  JPEG_QUALITY=85     L33  MAX_MB=6
+  L34  GUTTER_PX=8         L35  BG=(46,46,46)
+  L36  CELL_BG=(46,46,46)
+
+---
+
+## 7. FILE-BY-FILE SYMBOL MAP  (grep fuel)
+
+---
+### lvs_mask_gallery.py  (2158L) — Main Tk GUI
+---
+
+Module-level helpers
+  L88   def _conf_colour(c: float) -> str
+  L98   def make_aspect_thumb(path, max_w, max_h, tint_grey=False) -> ImageTk.PhotoImage
+  L115  def make_hed_thumb(hex_data, enc, max_w, max_h) -> ImageTk.PhotoImage
+  L131  def clear_thumb_cache()
+  L267  def apply_style(root: tk.Tk)
+
+ZoomDialog  L137 (tk.Toplevel)
+  L138  def __init__(parent, path, title_hint)
+  L161  def _build_ui()
+  L179  def _load()
+  L187  def _zoom(delta)
+  L192  def _fit_view()
+  L196  def _one_to_one()
+  L201  def _wheel(event)
+  L209  def _render(_event=None)
+
+Tooltip  L229
+  L232  def __init__(widget, text_fn)
+  L241  def _schedule(_e=None)
+  L245  def _cancel(_e=None)
+  L253  def _show()
+
+MaskCell  L302 (tk.Frame)
+  L303  def __init__(parent, fname, mask_path, conf, reason, on_click,
+                     max_size=THUMB_MASK_MAX, bg=ROW_BG, is_orphan=False)
+  L319  def _build()
+  L341  def _click(event)
+  L345  def set_selected(on: bool)
+  L357  def mark_user()
+
+SourceRow  L365 (tk.Frame)
+  L366  def __init__(parent, stem, hed_data, select_path, masks_dir,
+                     assignments, on_cell_click, on_header_click, bg=ROW_BG)
+  L386  def _build()
+        └─ HED thumbnail (if present), select thumbnail (if present),
+           edited thumbnail (if present), stem label, badge, mask grid
+  L501  def refresh()
+  L544  def _mtime(fn, a) -> float
+  L552  def set_target_mode(on: bool)
+  L561  def deselect_all()
+  L565  @property def mask_count -> int
+
+OrphanTray  L573 (tk.Frame)
+  L574  def __init__(parent, masks_dir, assignments, on_cell_click, on_bg_click)
+  L584  def _build()
+  L624  def _on_inner_configure(_e=None)
+  L627  def _hscroll(event)
+  L635  def refresh()
+
+LVSMaskGallery  L667 (tk.Tk)
+  L669  def __init__(db_path=None, masks_dir=None, select_dir=None, force_wm=False)
+  L704  def _build_ui()
+        └─ toolbar (rerun, commit, gallery, diag, setup buttons)
+        └─ glow badge (Eidolon status indicator: DATABASE ABSENT / NO HED INGESTED
+                        / PARTIAL MATCHES / EIDOLON COMPLETE)
+        └─ context frame, status bar, progress bar
+        └─ PanedWindow: scrollable canvas (source rows) + orphan tray
+  L815  def _on_scroll_configure(_e=None)
+  L818  def _on_canvas_resize(event)
+  L821  def _vscroll(event)
+  L831  def _autostart()
+        └─ Resume from .lvs_state.json OR auto-detect workspace OR open paths dialog
+  L903  def _open_paths_dialog()
+  L945  def _load_hed_raw()
+        └─ Load HED from ingest.db, **restricted to stems present in select/**
+  L997  def _build_select_index()
+  L1009 def _select_path_for(stem) -> Path|None
+  L1018 def _edited_path_for(stem) -> Path|None
+        └─ searches edits/output/ for {stem}_edited.*
+  L1042 def _update_glow_status()
+        └─ DATABASE ABSENT → RED | NO HED INGESTED → YELLOW
+           PARTIAL MATCHES → YELLOW | EIDOLON COMPLETE → GREEN
+  L1094 def _run_matcher()
+  L1099 def _rerun_matcher()
+  L1114 def _matcher_worker()
+        └─ Watermark check → HED load → mc.run_matcher() → diagnostics → state save
+  L1256 def _clear_ui()
+  L1266 def _show_loading()
+  L1273 def _ensure_all_masks_assigned()
+  L1323 def _populate()
+        └─ Tiered sort: 1=HED+select+edited, 2=select+edited(no HED),
+           3=edited-only, 4=select-only, 5=unmatched
+  L1437 def _escape(_e=None)
+  L1440 def _deselect()
+  L1467 def _clear_target_mode()
+  L1471 def _update_selection_highlights()
+  L1513 def _on_mask_clicked(cell, event=None)
+        └─ Ctrl multi-select, Shift range-select, click-to-orphan on second click
+  L1560 def _orphan_mask(fname, current_src)
+  L1578 def _on_row_header_clicked(stem)
+  L1619 def _on_orphan_drop()
+  L1651 def _open_diagnostics()
+  L1695 def _do_commit()
+  L1747 def _do_galleries()
+  L1779 def _wm_guard(*_)
+  L1785 def _status(msg, pct=None)
+  L1795 def _ctx(msg)
+  L1798 def _update_stats(matched, orphaned, total)
+  L1804 def _update_stats_from_assignments()
+
+PathsDialog  L1848 (tk.Toplevel)
+  L1848 def __init__(parent, db, masks, select)
+  L1860 def _build(db, masks, select)
+  L1929 def _autodetect()
+  L1941 def _refresh_indicators()
+  L1966 def _ok()
+
+autodetect_workspace  L1825 (module-level)
+  └─ Searches up to 4 parent dirs from script location for ingest.db + masks/ + select/
+
+run_headless  L1835 (module-level)
+  └─ CLI headless path: watermark → matcher → diagnostics → state → optional commit
+
+main  L1880
+  └─ argparse: --db, --masks, --select, --commit, --no-wm, --force-wm, --headless
+
+---
+### matcher_core.py  (813L) — CV Matching Engine
+---
+
+Tuning constants  L39–L71 (see Constants Hub above)
+
+Edge / hash helpers
+  L76   def colour_edges(bgr) -> np.ndarray
+        └─ Multi-scale Sobel + Canny per channel, dilate(2×2)
+  L94   def dct_phash(edges) -> int
+        └─ 32×32 DCT, 8×8 median-hash, 64-bit int
+  L108  def hamming(a, b) -> int
+
+Scoring functions
+  L114  def chamfer_score(mask_edges, hed_prep) -> float
+        └─ Fraction of mask edge pixels within TOL distance of HED dt
+  L123  def preview_edge_overlap(mask_colored_mask, preview_edges) -> float
+        └─ Fraction of preview edges inside mask colored regions
+  L135  def preview_structure_correlation(mask_gray, preview_gray) -> float
+        └─ Zero-mean normalized cross-correlation (ZNCC)
+  L150  def aspect_ratio_score(mask_hw, src_shape) -> float
+        └─ (min AR / max AR) ** AR_POWER
+  L161  def quality_score(mask_data) -> float
+        └─ Edge density + spatial spread; reject if < MIN_EDGE_PCT
+  L183  def compute_confidence(score_dict) -> (top1_src, conf, top1, top2)
+        └─ sigmoid margin gate + absolute minimum gate
+
+Prep functions
+  L197  def prep_hed(gray_arr) -> dict
+        └─ Resize to 256×192, threshold HED_THRESH, distanceTransform
+  L211  def prep_preview(bgr) -> dict
+        └─ Letterbox to 256×192, Canny edges, gray canvas
+  L234  def prep_mask(path) -> dict|None
+        └─ Load, colored mask extraction (non-black), letterbox, medianBlur,
+           colour_edges, edge count, sparse flag, quality score
+
+Data loaders
+  L281  def load_heds_from_db(db_path, select_stems=None) -> (heds_dict, meta_dict)
+        └─ SELECT previews.edge_map_data FROM previews JOIN files;
+         **filters to stems present in select_stems set**
+  L332  def load_previews(select_dir, stems=None) -> dict
+  L349  def load_edited(edits_dir, stems=None) -> dict
+  L366  def enumerate_select_stems(select_dir) -> set[str]
+
+Clustering
+  L379  def cluster_by_phash(items, thresh=PHASH_THRESH) -> [[int]]
+  L395  def temporal_clusters(masks, window=TIME_WINDOW) -> [[int]]
+  L414  def mask_mask_clusters(masks, thresh=MM_PHASH_THRESH) -> [[int]]
+  L430  def build_cluster_scores(cluster_ids, all_scores, sources) -> {cidx: {src: score}}
+
+Main pipeline
+  L446  def run_matcher(heds_dict, masks_dir, select_dir=None, edits_dir=None,
+                        progress_cb=None) -> (assignments, mask_data, diagnostics)
+        Phase 1: Load HEDs (preview-restricted)      L462
+        Phase 2: Load previews (REQUIRED)           L478
+        Phase 3: Load edited (optional)               L495
+        Phase 4: Load + quality-filter masks          L506
+        Phase 5: phash clustering                     L535
+        Phase 6: Multi-metric scoring               L555
+        Phase 7: Consensus + cluster vote           L603
+        Phase 8: Assignment + cardinality cap         L622
+        Phase 9: Diagnostics + summary                L655
+
+---
+### state_manager.py  (409L) — Session Persistence
+---
+
+  L36  STATE_FILE = ".lvs_state.json"
+  L37  VERSION = 3
+  L38  MATCH_VER = "0.4.0"
+
+  L41  def state_path(masks_dir) -> Path
+  L45  def load_state(masks_dir) -> dict|None
+        └─ Path Healing: resolves stored absolute paths against current masks_dir
+           via relative reconstruction, sibling fallback, and direct name matching
+  L107 def save_state(masks_dir, state)
+        └─ Stores paths relative to masks_dir for portability
+  L145 def build_fresh_state(db_path, masks_dir, select_dir, assignments,
+                             diagnostics=None, diagnostics_path='', wm_results=None)
+  L169 def reassign(state, filename, new_source, masks_dir)
+  L182 def commit_renames(state, masks_dir, orphan_subdir="_orphans",
+                            skip_orphan_move=True) -> {src: [Path]}
+        └─ In-place rename to {src}_mask_{N}.png (N=1..12)
+           v0.3.2: skip_orphan_move=True → orphans stay in place (no _orphans/ subdir)
+  L271 def save_match_records(state, diagnostics, masks_dir,
+                               edit_db_path="/home/user/agentic_edit/edit.db") -> int
+        └─ Writes mask_matches table to edit.db (downstream handoff)
+           Returns -1 if edit.db not found (non-fatal, writes skip note to diag dir)
+
+---
+### watermark_remover.py  (384L) — Watermark Stripper
+---
+
+Embedded assets
+  L24  _ASSET_48_B64  (48×48 alpha-map PNG, base64)
+  L55  _ASSET_96_B64  (96×96 alpha-map PNG, base64)
+
+Helpers
+  L195 def _load_asset(b64) -> np.ndarray
+       └─ cv2.imdecode from base64 → BGR numpy array
+  L204 def _alpha_map(bg) -> np.ndarray
+       └─ Max channel → normalize to [0,1] float32
+
+DetectionResult  L214 (@dataclass)
+  detected: bool, confidence: float, region: (x,y,w,h)
+
+WatermarkRemover  L221
+  L224 def __init__(logo_value=255.0)
+       └─ Load + resize embedded assets to exact 48×48 / 96×96
+  L235 def _interpolated_alpha(size_px) -> np.ndarray
+       └─ Resize alpha map to detected logo size (INTER_LINEAR/INTER_AREA)
+  L242 def detect(image) -> DetectionResult
+       └─ Search bottom-right 256×256 region
+          Multi-scale NCC (16..120px, step 2) with scale-weighted scores
+          Gradient magnitude correlation confirmation (Sobel on detected region)
+          Confidence = spatial_score×0.50 + gradient_score×0.30, threshold 0.30
+  L306 def remove(image) -> np.ndarray
+       └─ detect → if found, _blend with reverse-alpha formula
+  L319 def _blend(image, alpha_map, pos)
+       └─ original = (watermarked - α·255) / (1-α), clipped [0,255]
+
+sample_and_remove_all  L342
+  └─ Sample 5 masks → detect → if ≥2 hits or force=True, clean all masks in dir
+
+---
+### gallery_builder.py  (163L) — Atlas Builder
+---
+
+  L30  CANVAS_W=2048  CANVAS_H=1536  JPEG_QUALITY=85  MAX_MB=6
+  L34  GUTTER_PX=8    BG=(46,46,46)  CELL_BG=(46,46,46)
+
+  L39  def _grid_dims(n) -> (cols, rows)
+       └─ 1→1×1, 2→2×1, 3-4→2×2, 5-6→3×2, 7-9→3×3, 10+→4×3
+  L48  def build_gallery(source_stem, mask_paths, out_dir,
+                        source_path=None, canvas_w=CANVAS_W, canvas_h=CANVAS_H,
+                        quality=JPEG_QUALITY, max_mb=MAX_MB) -> Path|None
+       └─ Aspect-ratio driven cell sizing, dynamic canvas wrap, JPEG quality fallback
+  L138 def build_all_galleries(source_mask_map, base_dir,
+                              source_paths=None, progress_cb=None) -> [Path]
+       └─ Iterates {stem: [mask_paths]} from state_manager.get_source_mask_map()
+
+---
+### gallery_diagnostic.py  (290L) — Report Renderer
+---
+
+  L21  def write_json(diagnostics, out_path)
+  L28  def _fmt_score(v) -> str
+  L37  def build_report(diagnostics, wm_results=None) -> str
+       └─ Header + watermark removal block + summary + config +
+          temporal clusters + mask-mask clusters +
+          per-mask diagnostics (top 5 combined scores, AR, HED, override flags) +
+          problem lists: worst orphans, ambiguous (gap<0.03), low-conf (<0.60),
+          overflow-rejected, sparse masks
+  L266 def save_report(diagnostics, out_dir, wm_results=None) -> Path|None
+       └─ Writes .json + single maximal .txt to <masks_dir>/_diagnostics/
+
+---
+
+## 8. NON-OBVIOUS BEHAVIOURS / GOTCHAS
+
+1. **HED is restricted to select/ stems.** `_load_hed_raw()` builds a set of
+   stems from `select/` and drops any HED rows whose `file_name` stem is not
+   present. This prevents the matcher from creating phantom match targets for
+   images that were culled out upstream.
+
+2. **Preview is REQUIRED for a valid match target.** `run_matcher()` filters
+   `sources` to `valid_sources` — only stems with a preview file in `select/`
+   can receive masks. HED and edited data assist but cannot replace the preview.
+
+3. **Tiered row sorting is deterministic.** `_populate()` sorts sources into
+   5 priority tiers: (1) HED+select+edited, (2) select+edited (no HED),
+   (3) edited-only, (4) select-only, (5) everything else. This puts the
+   most-verifiable images at the top of the scrollable canvas.
+
+4. **Mask thumbnail click behavior is modal.** First click selects; second click
+   on the SAME selected mask orphans it (if it was assigned). Clicking a
+   different mask while one is selected moves selection. Ctrl enables multi-select.
+   Shift enables range-select within the same container.
+
+5. **Cardinality cap is hard at 12.** `MAX_PER_SRC=12` in matcher_core; overflow
+   masks are reassigned to `_ORPHAN_` with reason `'overflow'`. The UI badge
+   shows `n/12` in red when exceeded.
+
+6. **Watermark checkbox is a one-way guard.** `_wm_guard()` forces the var back
+   to `True` if the user tries to disable it. This is intentional — the app
+   assumes all Gemini outputs may carry visible watermarks and treats removal
+   as a mandatory hygiene step.
+
+7. **State file uses relative paths for portability.** `save_state()` converts
+   all paths to relative against `masks_dir`. `load_state()` performs Path
+   Healing: tries relative resolution, parent-relative reconstruction, and
+   direct sibling fallback.
+
+8. **Commit is in-place, no orphan subdirectory.** v0.3.2 changed
+   `skip_orphan_move=True` by default. Orphaned masks stay in `masks/` with
+   their original names; only matched masks are renamed to `{stem}_mask_N.png`.
+
+9. **Edited thumbnail detection is fuzzy.** `_edited_path_for()` tries
+   `{stem}_edited.jpg/jpeg/png/JPG/PNG` plus a full directory scan for stem
+   match with `_edited` suffix. This handles case variations and extension
+   uncertainty from downstream editors.
+
+10. **Glow badge is a synthetic status indicator, not a file existence check.**
+    `_update_glow_status()` checks `db_exists`, `hed_stems`, and the pairwise
+    presence of select + edited per stem. It does NOT check whether masks
+    actually exist on disk for those stems.
+
+---
+
+## 9. BUG SWEEP / CRITICAL FIXES (v0.2 → v0.3.2 delta)
+
+| # | File | Issue | Fix |
+|---|------|-------|-----|
+| 1 | `lvs_mask_gallery.py` | HED maps loaded for ALL database stems regardless of whether the source image survived culling, causing "orphan HED decode errors" and false match targets. | `_load_hed_raw()` now builds `select_stems` from `select/` directory contents and filters the SQL query: `if stem.upper() not in select_stems: continue`. |
+| 2 | `lvs_mask_gallery.py` | `cursor='no'` on Checkbutton caused TclError / startup crash on Linux/X11 (invalid cursor name). | Removed `cursor='no'` entirely; the checkbutton is cosmetic-only anyway. |
+| 3 | `lvs_mask_gallery.py` | Diagnostics button failed after session resume because `_last_diag_dir` was transient (set during matcher run but lost on resume). | `_open_diagnostics()` now implements a two-strategy fallback: (1) `_last_diag_dir` if set, (2) `<masks_dir>/_diagnostics/` as fallback, scanning for `match_diag_*.txt`. |
+| 4 | `lvs_mask_gallery.py` | `_ensure_all_masks_assigned()` not called before `_populate()`, causing unindexed masks (e.g. from resumed state) to disappear from the UI entirely. | Added `_ensure_all_masks_assigned()` call at the top of `_populate()`; any mask file on disk not in assignments gets added as `_ORPHAN_` with `user_overridden=False`. |
+| 5 | `state_manager.py` | `commit_renames` moved orphans to `_orphans/` subdirectory, creating a second directory tree the user had to manage. | Added `skip_orphan_move=True` default; orphans stay in-place. `_orphans/` subdir creation is skipped entirely. |
+| 6 | `state_manager.py` | State file saved absolute paths, breaking when the workspace was moved or copied to another machine. | `save_state()` now converts all paths relative to `masks_dir` using `Path.relative_to()`. `load_state()` implements Path Healing with three fallback strategies. |
+| 7 | `state_manager.py` | `save_match_records()` crashed with `FileNotFoundError` when `edit.db` did not exist (i.e. agentic_edit pipeline not yet run). | Returns `-1` early when `edit_db` absent; writes a `match_records_skipped.txt` note in `_diagnostics/` explaining the dependency. |
+| 8 | `gallery_diagnostic.py` | HTML bloat from v0.2 diagnostic renderer caused massive file sizes and browser dependency. | Replaced HTML renderer with single maximal `.txt` plain-text output. `build_report()` returns one string; `save_report()` writes `.txt` + `.json`. |
+| 9 | `watermark_remover.py` | No tracking of whether watermark removal actually ran or how many masks were cleaned. | `wm_results` dict now tracked in `_matcher_worker()` and persisted into state. `gallery_diagnostic.py` renders the full watermark block in every report. |
+| 10 | `gallery_builder.py` | Frame outlines around cells created visual clutter; background color mismatch caused visible borders. | v0.3.2: `BG=CELL_BG=(46,46,46)` — no outlines, only `GUTTER_PX` gap separation. Cells appear to float on uniform grey. |
+
+---
+
+## 10. QUICK SYMBOL LOCATOR  (consolidated grep targets)
+
+```
+apply_style / make_aspect_thumb / make_hed_thumb / clear_thumb_cache
+    → lvs_mask_gallery.py
+ZoomDialog / Tooltip / MaskCell / SourceRow / OrphanTray
+    → lvs_mask_gallery.py
+LVSMaskGallery / _build_ui / _autostart / _matcher_worker / _populate
+    → lvs_mask_gallery.py
+_on_mask_clicked / _orphan_mask / _on_row_header_clicked / _on_orphan_drop
+    → lvs_mask_gallery.py
+_load_hed_raw / _build_select_index / _select_path_for / _edited_path_for
+    → lvs_mask_gallery.py
+_update_glow_status / _ensure_all_masks_assigned / _wm_guard
+    → lvs_mask_gallery.py
+_open_diagnostics / _do_commit / _do_galleries / _open_paths_dialog
+    → lvs_mask_gallery.py
+PathsDialog / autodetect_workspace / run_headless / main
+    → lvs_mask_gallery.py
+
+colour_edges / dct_phash / hamming / chamfer_score / preview_edge_overlap
+    → matcher_core.py
+preview_structure_correlation / aspect_ratio_score / quality_score / compute_confidence
+    → matcher_core.py
+prep_hed / prep_preview / prep_mask / load_heds_from_db / load_previews / load_edited
+    → matcher_core.py
+temporal_clusters / mask_mask_clusters / cluster_by_phash / build_cluster_scores
+    → matcher_core.py
+run_matcher
+    → matcher_core.py
+
+state_path / load_state / save_state / build_fresh_state / reassign / commit_renames
+    → state_manager.py
+save_match_records
+    → state_manager.py
+
+WatermarkRemover / detect / remove / _blend / _interpolated_alpha / _load_asset / _alpha_map
+    → watermark_remover.py
+sample_and_remove_all / DetectionResult
+    → watermark_remover.py
+
+build_gallery / build_all_galleries / _grid_dims
+    → gallery_builder.py
+
+build_report / save_report / write_json / _fmt_score
+    → gallery_diagnostic.py
+```
+
+---
+# END OF ARCHMAP · LVS MASK GALLERY v0.4.0
