@@ -1211,7 +1211,9 @@ class LVSMaskGallery(tk.Tk):
 
             prog(f'Loaded {len(heds_dict)} HED maps — matching…', 0.12)
             assignments, _, diagnostics = mc.run_matcher(
-                heds_dict, self._masks_dir, prog
+                heds_dict, self._masks_dir,
+                select_dir=self._select_dir,
+                progress_cb=prog,
             )
 
             # Persist diagnostics to disk (single .txt – includes watermark info)
@@ -1755,9 +1757,10 @@ class LVSMaskGallery(tk.Tk):
                                 'No matched masks found. Commit first.')
             return
 
-        base = Path(self._masks_dir).parent
-        # build source path lookup for orientation
-        source_paths = {stem: path for stem, path in self._sel_index.items()}
+        base = Path(self._masks_dir)
+        # build source path lookup for orientation (case-insensitive on source stem)
+        source_paths = {stem: self._select_path_for(stem) for stem in src_map}
+        source_paths = {stem: p for stem, p in source_paths.items() if p}
 
         def _run():
             def prog(msg, pct):
@@ -2075,7 +2078,9 @@ def run_headless(db_path: str, masks_dir: str, select_dir: str = '',
         
     print(f"Loaded {len(heds_dict)} HED maps. Running matcher...")
     assignments, _, diagnostics = mc.run_matcher(
-        heds_dict, str(masks_dir), lambda msg, pct: print(f"  [matcher] {int(pct*100)}%: {msg}")
+        heds_dict, str(masks_dir),
+        select_dir=str(select_dir) if select_dir else None,
+        progress_cb=lambda msg, pct: print(f"  [matcher] {int(pct*100)}%: {msg}"),
     )
     
     # 4. Save diagnostics

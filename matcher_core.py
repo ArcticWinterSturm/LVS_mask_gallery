@@ -740,6 +740,8 @@ def run_matcher(
 
         prev_dict = {k: round(v, 4) for k, v in all_preview_scores[idx].items()}
         hed_dict = {k: round(v, 4) for k, v in all_hed_scores[idx].items()}
+        ssim_dict = {k: round(v, 4) for k, v in all_ssim_scores[idx].items()}
+        ar_dict = {k: round(v, 4) for k, v in all_ar_scores[idx].items()}
         comb_dict = {k: round(v, 4) for k, v in combined_scores[idx].items()}
         top_comb = sorted(comb_dict.items(), key=lambda x: (-x[1], x[0]))[:5]
         mask_diag[fn] = {
@@ -754,6 +756,8 @@ def run_matcher(
             'mask_mask_cluster_id': mm_id_map[idx],
             'preview_scores': prev_dict,
             'hed_scores': hed_dict,
+            'ssim_scores': ssim_dict,
+            'ar_scores': ar_dict,
             'combined_scores': comb_dict,
             'top_combined': top_comb,
             'assigned_source': source,

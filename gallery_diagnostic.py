@@ -72,8 +72,8 @@ def build_report(
     # ── Summary block ───────────────────────────────────────────────────
     lines.append("  SUMMARY")
     lines.append(dash)
-    lines.append(f"    masks loaded          : {s.get('total_masks',0)}")
-    lines.append(f"    HED sources           : {s.get('total_sources',0)}")
+    lines.append(f"    masks loaded          : {s.get('scored', s.get('total_masks_input',0))}")
+    lines.append(f"    HED sources           : {s.get('total_sources_all', s.get('valid_sources_with_previews',0))}")
     lines.append(f"    matched (non-orphan)  : {s.get('matched',0)}")
     lines.append(f"    orphaned              : {s.get('orphaned',0)}")
     lines.append(f"    overflow-rejected     : {s.get('overflow_rejected',0)}")
